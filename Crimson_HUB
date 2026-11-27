@@ -1,0 +1,540 @@
+--[[
+  Blox Fruits Auto Farm - "Crimson Hub" (standalone)
+  Executor context: Synapse/Krnl/Fluxus/etc. style script environment
+  Features: auto level farm (quest+mob), auto stats, tween movement, weapon equip, safe distance
+  NOTE: Game updates can change quest/mob names or remotes. Adjust tables below if needed.
+]]
+
+-- Services
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualUser = game:GetService("VirtualUser")
+local HttpService = game:GetService("HttpService")
+local Workspace = game:GetService("Workspace")
+
+local LP = Players.LocalPlayer
+
+-- Config
+local Config = {
+    AutoFarm = false,
+    AutoStats = false,
+    StatTarget = "Melee", -- Melee, Defense, Sword, Gun, Blox Fruit
+    WeaponName = "",      -- empty = auto pick first tool
+    FarmDistance = 8,     -- studs above/below mob
+    TweenSpeed = 300,     -- studs/sec
+    SafeMode = true,      -- keep character slightly offset to reduce hits
+    AutoQuest = true,
+    AttackDelay = 0.15,
+}
+
+-- State
+local State = {
+    CurrentMob = nil,
+    CurrentQuest = nil,
+    Tween = nil,
+    Running = false,
+    Connections = {},
+}
+
+-- Simple UI (minimal, no external dependency)
+local function createUI()
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "CrimsonHub"
+    gui.ResetOnSpawn = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    pcall(function() gui.Parent = game:GetService("CoreGui") end)
+    if not gui.Parent then gui.Parent = LP:WaitForChild("PlayerGui") end
+
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0, 320, 0, 360)
+    frame.Position = UDim2.new(0, 20, 0.5, -180)
+    frame.BackgroundColor3 = Color3.fromRGB(18, 10, 12)
+    frame.BorderColor3 = Color3.fromRGB(140, 24, 34)
+    frame.BorderSizePixel = 1
+    frame.Parent = gui
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -20, 0, 36)
+    title.Position = UDim2.new(0, 10, 0, 8)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 18
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.TextColor3 = Color3.fromRGB(240, 220, 210)
+    title.Text = "Crimson Hub | Blox Fruits"
+    title.Parent = frame
+
+    local status = Instance.new("TextLabel")
+    status.Name = "Status"
+    status.Size = UDim2.new(1, -20, 0, 24)
+    status.Position = UDim2.new(0, 10, 0, 42)
+    status.BackgroundTransparency = 1
+    status.Font = Enum.Font.Gotham
+    status.TextSize = 12
+    status.TextXAlignment = Enum.TextXAlignment.Left
+    status.TextColor3 = Color3.fromRGB(190, 160, 150)
+    status.Text = "Status: idle"
+    status.Parent = frame
+
+    local y = 76
+    local function makeToggle(label, key)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, -20, 0, 34)
+        btn.Position = UDim2.new(0, 10, 0, y)
+        btn.BackgroundColor3 = Color3.fromRGB(35, 16, 20)
+        btn.BorderColor3 = Color3.fromRGB(90, 20, 30)
+        btn.Font = Enum.Font.Gotham
+        btn.TextSize = 14
+        btn.TextColor3 = Color3.fromRGB(235, 225, 215)
+        btn.AutoButtonColor = true
+        btn.Parent = frame
+
+        local function refresh()
+            local on = Config[key]
+            btn.Text = label .. ": " .. (on and "ON" or "OFF")
+            btn.BackgroundColor3 = on and Color3.fromRGB(120, 18, 32) or Color3.fromRGB(35, 16, 20)
+        end
+        btn.MouseButton1Click:Connect(function()
+            Config[key] = not Config[key]
+            refresh()
+        end)
+        refresh()
+        y = y + 40
+        return btn
+    end
+
+    local function makeCycle(label, key, values)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, -20, 0, 34)
+        btn.Position = UDim2.new(0, 10, 0, y)
+        btn.BackgroundColor3 = Color3.fromRGB(35, 16, 20)
+        btn.BorderColor3 = Color3.fromRGB(90, 20, 30)
+        btn.Font = Enum.Font.Gotham
+        btn.TextSize = 14
+        btn.TextColor3 = Color3.fromRGB(235, 225, 215)
+        btn.Parent = frame
+
+        local idx = table.find(values, Config[key]) or 1
+        local function refresh()
+            Config[key] = values[idx]
+            btn.Text = label .. ": " .. tostring(Config[key])
+        end
+        btn.MouseButton1Click:Connect(function()
+            idx = idx % #values + 1
+            refresh()
+        end)
+        refresh()
+        y = y + 40
+        return btn
+    end
+
+    makeToggle("Auto Farm", "AutoFarm")
+    makeToggle("Auto Quest", "AutoQuest")
+    makeToggle("Auto Stats", "AutoStats")
+    makeToggle("Safe Mode", "SafeMode")
+    makeCycle("Stat", "StatTarget", {"Melee", "Defense", "Sword", "Gun", "Blox Fruit"})
+
+    local hint = Instance.new("TextLabel")
+    hint.Size = UDim2.new(1, -20, 0, 72)
+    hint.Position = UDim2.new(0, 10, 1, -80)
+    hint.BackgroundTransparency = 1
+    hint.Font = Enum.Font.Gotham
+    hint.TextSize = 11
+    hint.TextWrapped = true
+    hint.TextXAlignment = Enum.TextXAlignment.Left
+    hint.TextYAlignment = Enum.TextYAlignment.Top
+    hint.TextColor3 = Color3.fromRGB(160, 140, 135)
+    hint.Text = "Weapon: equip manually or set Config.WeaponName. If quests/mobs break after update, edit QuestTable. Run in executor."
+    hint.Parent = frame
+
+    return {gui = gui, status = status}
+end
+
+local UI = createUI()
+local function setStatus(msg)
+    UI.status.Text = "Status: " .. msg
+end
+
+-- Helpers
+local function getChar()
+    local char = LP.Character or LP.CharacterAdded:Wait()
+    local hrp = char:WaitForChild("HumanoidRootPart", 5)
+    local hum = char:WaitForChild("Humanoid", 5)
+    return char, hrp, hum
+end
+
+local function alive()
+    local char, hrp, hum = getChar()
+    return char and hrp and hum and hum.Health > 0, char, hrp, hum
+end
+
+local function noclip(on)
+    local ok, char = alive()
+    if not ok then return end
+    for _, p in ipairs(char:GetDescendants()) do
+        if p:IsA("BasePart") then
+            p.CanCollide = not on and true or false
+        end
+    end
+end
+
+local function cancelTween()
+    if State.Tween then
+        pcall(function() State.Tween:Cancel() end)
+        State.Tween = nil
+    end
+end
+
+local function tweenTo(cf)
+    local ok, _, hrp = alive()
+    if not ok or not hrp then return false end
+    cancelTween()
+    local dist = (hrp.Position - cf.Position).Magnitude
+    local t = math.max(dist / math.max(Config.TweenSpeed, 50), 0.05)
+    local info = TweenInfo.new(t, Enum.EasingStyle.Linear)
+    State.Tween = TweenService:Create(hrp, info, {CFrame = cf})
+    State.Tween:Play()
+    local done = false
+    State.Tween.Completed:Connect(function() done = true end)
+    local start = tick()
+    while not done and Config.AutoFarm and tick() - start < t + 2 do
+        local ok2, _, hrp2, hum2 = alive()
+        if not ok2 or not hrp2 or hum2.Health <= 0 then cancelTween() return false end
+        hrp2.Velocity = Vector3.new(0, 0, 0)
+        RunService.Heartbeat:Wait()
+    end
+    return true
+end
+
+local function equipWeapon()
+    local ok, char = alive()
+    if not ok then return end
+    local tool = nil
+    if Config.WeaponName ~= "" then
+        tool = char:FindFirstChild(Config.WeaponName) or LP.Backpack:FindFirstChild(Config.WeaponName)
+    end
+    if not tool then
+        for _, t in ipairs(LP.Backpack:GetChildren()) do
+            if t:IsA("Tool") then tool = t break end
+        end
+        if not tool then
+            for _, t in ipairs(char:GetChildren()) do
+                if t:IsA("Tool") then tool = t break end
+            end
+        end
+    end
+    if tool and tool.Parent ~= char then
+        pcall(function() tool.Parent = char end)
+    end
+end
+
+-- Level/quest table for Sea 1/2/3 progression (main quest line)
+-- Format: {minLevel, maxLevel, questName, questId, mobName, questPos, mobPos, sea}
+-- sea: 1=First Sea, 2=Second Sea, 3=Third Sea
+local QuestTable = {
+    -- Sea 1
+    {0, 9,      "BanditQuest1", 1, "Bandit", CFrame.new(1060, 16, 1547), CFrame.new(1145, 16, 1630), 1},
+    {10, 14,    "JungleQuest", 1, "Monkey", CFrame.new(-1601, 36, 153), CFrame.new(-1448, 22, 224), 1},
+    {15, 29,    "JungleQuest", 2, "Gorilla", CFrame.new(-1601, 36, 153), CFrame.new(-1242, 6, -486), 1},
+    {30, 39,    "BuggyQuest1", 1, "Pirate", CFrame.new(-1140, 4, 3831), CFrame.new(-1200, 4, 3900), 1},
+    {40, 59,    "BuggyQuest1", 2, "Brute", CFrame.new(-1140, 4, 3831), CFrame.new(-1145, 14, 4320), 1},
+    {60, 74,    "DesertQuest", 1, "Desert Bandit", CFrame.new(897, 6, 4388), CFrame.new(932, 6, 4485), 1},
+    {75, 89,    "DesertQuest", 2, "Desert Officer", CFrame.new(897, 6, 4388), CFrame.new(1570, 10, 4370), 1},
+    {90, 99,    "SnowQuest", 1, "Snow Bandit", CFrame.new(1386, 87, -1298), CFrame.new(1370, 87, -1420), 1},
+    {100, 119,  "SnowQuest", 2, "Snowman", CFrame.new(1386, 87, -1298), CFrame.new(1215, 105, -1470), 1},
+    {120, 149,  "MarineQuest2", 1, "Chief Petty Officer", CFrame.new(-5035, 28, 4325), CFrame.new(-4880, 22, 4275), 1},
+    {150, 174,  "SkyQuest", 1, "Sky Bandit", CFrame.new(-4842, 717, -2620), CFrame.new(-4955, 295, -2890), 1},
+    {175, 189,  "SkyQuest", 2, "Dark Master", CFrame.new(-4842, 717, -2620), CFrame.new(-5255, 388, -2275), 1},
+    {190, 209,  "PrisonerQuest", 1, "Prisoner", CFrame.new(5308, 2, 474), CFrame.new(5098, -0, 474), 1},
+    {210, 249,  "PrisonerQuest", 2, "Dangerous Prisoner", CFrame.new(5308, 2, 474), CFrame.new(5654, 15, 866), 1},
+    {250, 274,  "ColosseumQuest", 1, "Toga Warrior", CFrame.new(-1577, 7, -2984), CFrame.new(-1820, 7, -2740), 1},
+    {275, 299,  "ColosseumQuest", 2, "Gladiator", CFrame.new(-1577, 7, -2984), CFrame.new(-1275, 7, -2995), 1},
+    {300, 324,  "MagmaQuest", 1, "Military Soldier", CFrame.new(-5316, 12, 8515), CFrame.new(-5410, 11, 8560), 1},
+    {325, 374,  "MagmaQuest", 2, "Military Spy", CFrame.new(-5316, 12, 8515), CFrame.new(-5800, 86, 8825), 1},
+    {375, 399,  "FishmanQuest", 1, "Fishman Warrior", CFrame.new(61122, 18, 1567), CFrame.new(60860, 18, 1540), 1},
+    {400, 449,  "FishmanQuest", 2, "Fishman Commando", CFrame.new(61122, 18, 1567), CFrame.new(61885, 18, 1470), 1},
+    {450, 474,  "SkyExp1Quest", 1, "God's Guard", CFrame.new(-4721, 845, -1952), CFrame.new(-4628, 845, -1940), 1},
+    {475, 524,  "SkyExp1Quest", 2, "Shanda", CFrame.new(-7860, 5545, -380), CFrame.new(-7685, 5566, -497), 1},
+    {525, 549,  "SkyExp2Quest", 1, "Royal Squad", CFrame.new(-7903, 5635, -1412), CFrame.new(-7660, 5606, -1460), 1},
+    {550, 624,  "SkyExp2Quest", 2, "Royal Soldier", CFrame.new(-7903, 5635, -1412), CFrame.new(-7834, 5620, -1790), 1},
+    {625, 649,  "FountainQuest", 1, "Galley Pirate", CFrame.new(5258, 38, 4052), CFrame.new(5555, 38, 3995), 1},
+    {650, 699,  "FountainQuest", 2, "Galley Captain", CFrame.new(5258, 38, 4052), CFrame.new(5675, 38, 4935), 1},
+
+    -- Sea 2 (700+)
+    {700, 724,  "Area1Quest", 1, "Raider", CFrame.new(-429, 73, 1836), CFrame.new(-728, 73, 2395), 2},
+    {725, 774,  "Area1Quest", 2, "Mercenary", CFrame.new(-429, 73, 1836), CFrame.new(-973, 73, 1836), 2},
+    {775, 799,  "Area2Quest", 1, "Swan Pirate", CFrame.new(635, 73, 918), CFrame.new(970, 73, 1215), 2},
+    {800, 874,  "Area2Quest", 2, "Factory Staff", CFrame.new(635, 73, 918), CFrame.new(685, 73, 650), 2},
+    {875, 899,  "MarineQuest3", 1, "Marine Lieutenant", CFrame.new(-2440, 73, -3216), CFrame.new(-2820, 73, -3055), 2},
+    {900, 949,  "MarineQuest3", 2, "Marine Captain", CFrame.new(-2440, 73, -3216), CFrame.new(-1860, 73, -3255), 2},
+    {950, 974,  "ZombieQuest", 1, "Zombie", CFrame.new(-5494, 48, -794), CFrame.new(-5655, 78, -935), 2},
+    {975, 999,  "ZombieQuest", 2, "Vampire", CFrame.new(-5494, 48, -794), CFrame.new(-6035, 6, -1320), 2},
+    {1000, 1049,"SnowMountainQuest", 1, "Snow Trooper", CFrame.new(609, 401, -5372), CFrame.new(535, 401, -5535), 2},
+    {1050, 1099,"SnowMountainQuest", 2, "Winter Warrior", CFrame.new(609, 401, -5372), CFrame.new(1225, 455, -5330), 2},
+    {1100, 1124,"IceSideQuest", 1, "Lab Subordinate", CFrame.new(-6061, 16, -4904), CFrame.new(-5720, 16, -4785), 2},
+    {1125, 1174,"IceSideQuest", 2, "Horned Warrior", CFrame.new(-6061, 16, -4904), CFrame.new(-6400, 16, -5800), 2},
+    {1175, 1199,"FireSideQuest", 1, "Magma Ninja", CFrame.new(-5429, 15, -5297), CFrame.new(-5475, 16, -5800), 2},
+    {1200, 1249,"FireSideQuest", 2, "Lava Pirate", CFrame.new(-5429, 15, -5297), CFrame.new(-5205, 42, -4700), 2},
+    {1250, 1274,"ShipQuest1", 1, "Ship Deckhand", CFrame.new(1037, 125, 32911), CFrame.new(1215, 125, 33055), 2},
+    {1275, 1299,"ShipQuest1", 2, "Ship Engineer", CFrame.new(1037, 125, 32911), CFrame.new(920, 44, 32935), 2},
+    {1300, 1324,"ShipQuest2", 1, "Ship Steward", CFrame.new(971, 125, 33245), CFrame.new(915, 125, 33450), 2},
+    {1325, 1349,"ShipQuest2", 2, "Ship Officer", CFrame.new(971, 125, 33245), CFrame.new(945, 181, 33335), 2},
+    {1350, 1374,"FrostQuest", 1, "Arctic Warrior", CFrame.new(5668, 28, -6484), CFrame.new(5975, 28, -6235), 2},
+    {1375, 1424,"FrostQuest", 2, "Snow Lurker", CFrame.new(5668, 28, -6484), CFrame.new(5510, 31, -6715), 2},
+    {1425, 1449,"ForgottenQuest", 1, "Sea Soldier", CFrame.new(-3054, 236, -10147), CFrame.new(-3020, 238, -10040), 2},
+    {1450, 1499,"ForgottenQuest", 2, "Water Fighter", CFrame.new(-3054, 236, -10147), CFrame.new(-3350, 252, -10520), 2},
+
+    -- Sea 3 (1500+)
+    {1500, 1524,"PiratePortQuest", 1, "Pirate Millionaire", CFrame.new(-290, 44, 5580), CFrame.new(-435, 44, 5620), 3},
+    {1525, 1574,"PiratePortQuest", 2, "Pistol Billionaire", CFrame.new(-290, 44, 5580), CFrame.new(-235, 44, 6025), 3},
+    {1575, 1599,"AmazonQuest", 1, "Dragon Crew Warrior", CFrame.new(5833, 51, -1101), CFrame.new(6305, 52, -1135), 3},
+    {1600, 1624,"AmazonQuest", 2, "Dragon Crew Archer", CFrame.new(5833, 51, -1101), CFrame.new(6620, 52, -240), 3},
+    {1625, 1649,"AmazonQuest2", 1, "Female Islander", CFrame.new(5448, 602, 749), CFrame.new(5715, 602, 725), 3},
+    {1650, 1699,"AmazonQuest2", 2, "Giant Islander", CFrame.new(5448, 602, 749), CFrame.new(5075, 602, 750), 3},
+    {1700, 1724,"MarineTreeIsland", 1, "Marine Commodore", CFrame.new(2179, 29, -6740), CFrame.new(2310, 29, -6610), 3},
+    {1725, 1774,"MarineTreeIsland", 2, "Marine Rear Admiral", CFrame.new(2179, 29, -6740), CFrame.new(3655, 29, -7050), 3},
+    {1775, 1799,"DeepForestIsland3", 1, "Fishman Raider", CFrame.new(-10582, 331, -8758), CFrame.new(-10520, 331, -8430), 3},
+    {1800, 1824,"DeepForestIsland3", 2, "Fishman Captain", CFrame.new(-10582, 331, -8758), CFrame.new(-11015, 331, -8605), 3},
+    {1825, 1849,"DeepForestIsland", 1, "Forest Pirate", CFrame.new(-13232, 332, -7626), CFrame.new(-13215, 332, -7760), 3},
+    {1850, 1899,"DeepForestIsland", 2, "Mythological Pirate", CFrame.new(-13232, 332, -7626), CFrame.new(-13485, 332, -7005), 3},
+    {1900, 1924,"DeepForestIsland2", 1, "Jungle Pirate", CFrame.new(-12682, 391, -9902), CFrame.new(-12040, 391, -9785), 3},
+    {1925, 1974,"DeepForestIsland2", 2, "Musketeer Pirate", CFrame.new(-12682, 391, -9902), CFrame.new(-13210, 391, -9755), 3},
+    {1975, 1999,"HauntedQuest1", 1, "Reborn Skeleton", CFrame.new(-9480, 142, 5566), CFrame.new(-8765, 142, 5965), 3},
+    {2000, 2024,"HauntedQuest1", 2, "Living Zombie", CFrame.new(-9480, 142, 5566), CFrame.new(-10145, 142, 6175), 3},
+    {2025, 2049,"HauntedQuest2", 1, "Demonic Soul", CFrame.new(-9515, 172, 6078), CFrame.new(-9530, 172, 6310), 3},
+    {2050, 2074,"HauntedQuest2", 2, "Posessed Mummy", CFrame.new(-9515, 172, 6078), CFrame.new(-9575, 172, 6545), 3},
+    {2075, 2099,"NutsIslandQuest", 1, "Peanut Scout", CFrame.new(-2105, 38, -10195), CFrame.new(-2145, 38, -10405), 3},
+    {2100, 2124,"NutsIslandQuest", 2, "Peanut President", CFrame.new(-2105, 38, -10195), CFrame.new(-2105, 38, -10095), 3},
+    {2125, 2149,"IceCreamIslandQuest", 1, "Ice Cream Chef", CFrame.new(-820, 66, -10965), CFrame.new(-875, 66, -10935), 3},
+    {2150, 2199,"IceCreamIslandQuest", 2, "Ice Cream Commander", CFrame.new(-820, 66, -10965), CFrame.new(-630, 66, -11295), 3},
+    {2200, 2224,"CakeQuest1", 1, "Cookie Crafter", CFrame.new(-2022, 38, -12028), CFrame.new(-2135, 38, -12055), 3},
+    {2225, 2249,"CakeQuest1", 2, "Cake Guard", CFrame.new(-2022, 38, -12028), CFrame.new(-1515, 38, -12280), 3},
+    {2250, 2274,"CakeQuest2", 1, "Baking Staff", CFrame.new(-1928, 38, -12840), CFrame.new(-1830, 38, -12925), 3},
+    {2275, 2299,"CakeQuest2", 2, "Head Baker", CFrame.new(-1928, 38, -12840), CFrame.new(-2210, 38, -12830), 3},
+    {2300, 2324,"ChocQuest1", 1, "Cocoa Warrior", CFrame.new(233, 29, -12200), CFrame.new(95, 29, -12235), 3},
+    {2325, 2349,"ChocQuest1", 2, "Chocolate Bar Battler", CFrame.new(233, 29, -12200), CFrame.new(640, 29, -12460), 3},
+    {2350, 2374,"ChocQuest2", 1, "Sweet Thief", CFrame.new(151, 30, -12775), CFrame.new(95, 30, -12635), 3},
+    {2375, 2399,"ChocQuest2", 2, "Candy Rebel", CFrame.new(151, 30, -12775), CFrame.new(15, 30, -12960), 3},
+    {2400, 2449,"CandyQuest1", 1, "Candy Pirate", CFrame.new(-1150, 16, -14445), CFrame.new(-1310, 16, -14560), 3},
+    {2450, 2499,"CandyQuest1", 2, "Snow Demon", CFrame.new(-1150, 16, -14445), CFrame.new(-865, 16, -14595), 3},
+    {2500, 2524,"TikiQuest1", 1, "Isle Outlaw", CFrame.new(-16545, 56, 105), CFrame.new(-16460, 56, 90), 3},
+    {2525, 2549,"TikiQuest1", 2, "Island Boy", CFrame.new(-16545, 56, 105), CFrame.new(-16855, 56, 15), 3},
+    {2550, 2574,"TikiQuest2", 1, "Sun-kissed Warrior", CFrame.new(-16539, 56, 1570), CFrame.new(-16360, 56, 1515), 3},
+    {2575, 2599,"TikiQuest2", 2, "Isle Champion", CFrame.new(-16539, 56, 1570), CFrame.new(-16965, 56, 1295), 3},
+    {2600, 2624,"TikiQuest3", 1, "Serpent Hunter", CFrame.new(-16665, 56, 1060), CFrame.new(-16565, 56, 1025), 3},
+    {2625, 2649,"TikiQuest3", 2, "Skull Slayer", CFrame.new(-16665, 56, 1060), CFrame.new(-16735, 56, 1210), 3},
+    {2650, math.huge, "TikiQuest3", 2, "Skull Slayer", CFrame.new(-16665, 56, 1060), CFrame.new(-16735, 56, 1210), 3},
+}
+
+local function getLevel()
+    local ok, data = pcall(function()
+        return LP.Data and LP.Data.Level and LP.Data.Level.Value
+    end)
+    if ok and type(data) == "number" then return data end
+    return 0
+end
+
+local function getQuestForLevel(level)
+    for _, q in ipairs(QuestTable) do
+        if level >= q[1] and level <= q[2] then
+            return {
+                QuestName = q[3], QuestId = q[4], MobName = q[5],
+                QuestCFrame = q[6], MobCFrame = q[7], Sea = q[8] or 1
+            }
+        end
+    end
+    local last = QuestTable[#QuestTable]
+    return {QuestName=last[3], QuestId=last[4], MobName=last[5], QuestCFrame=last[6], MobCFrame=last[7], Sea=last[8] or 3}
+end
+
+local function detectSea()
+    -- Heuristic: check for distinctive map objects/positions
+    local map = Workspace:FindFirstChild("Map")
+    if map then
+        if map:FindFirstChild("Dressrosa") or map:FindFirstChild("Don Swan Mansion") or map:FindFirstChild("IceCastle") then
+            return 2
+        end
+        if map:FindFirstChild("PortTown") or map:FindFirstChild("Hydra Island") or map:FindFirstChild("Turtle") or map:FindFirstChild("Haunted Castle") then
+            return 3
+        end
+    end
+    -- Fallback by character position against rough sea anchors
+    local ok, _, hrp = alive()
+    if ok and hrp then
+        local pos = hrp.Position
+        if pos.X < -10000 and pos.Z < -5000 then return 3 end
+        if pos.Z > 20000 or (pos.X > -7000 and pos.X < 8000 and pos.Z < -3000 and pos.Z > -14000) then return 2 end
+    end
+    return 1
+end
+
+local function travelToSea(targetSea)
+    local current = detectSea()
+    if current == targetSea then return true end
+    setStatus("Traveling to Sea " .. targetSea .. "...")
+    -- Best-effort common remotes; game updates may change names.
+    local comm = nil
+    pcall(function() comm = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("CommF_") end)
+    if not comm then return false end
+
+    local attempts = {}
+    if targetSea == 2 then
+        attempts = {{"TravelDressrosa"}, {"TravelToSea", 2}, {"TravelSecond"}}
+    elseif targetSea == 3 then
+        attempts = {{"TravelZou"}, {"TravelToSea", 3}, {"TravelThird"}}
+    elseif targetSea == 1 then
+        attempts = {{"TravelMain"}, {"TravelToSea", 1}, {"TravelFirst"}}
+    end
+
+    for _, args in ipairs(attempts) do
+        local ok = pcall(function() comm:InvokeServer(unpack(args)) end)
+        task.wait(1)
+        if ok and detectSea() == targetSea then return true end
+    end
+    return detectSea() == targetSea
+end
+
+local function hasQuest(questName)
+    local ok, questGui = pcall(function()
+        return LP.PlayerGui.Main.Quest.Visible
+    end)
+    if ok and questGui then
+        local titleOk, title = pcall(function()
+            return LP.PlayerGui.Main.Quest.Container.QuestTitle.Title.Text
+        end)
+        if titleOk and type(title) == "string" and string.find(title, questName:gsub("Quest", "")) then
+            return true
+        end
+    end
+    return false
+end
+
+local function startQuest(q)
+    if not q then return end
+    pcall(function()
+        local comm = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("CommF_")
+        comm:InvokeServer("StartQuest", q.QuestName, q.QuestId)
+    end)
+end
+
+local function findMob(mobName)
+    local enemies = Workspace:FindFirstChild("Enemies")
+    if not enemies then return nil end
+    local ok2, _, hrp = alive()
+    if not ok2 or not hrp then return nil end
+
+    local nearest, nd = nil, math.huge
+    for _, mob in ipairs(enemies:GetChildren()) do
+        if mob.Name == mobName then
+            local mhrp = mob:FindFirstChild("HumanoidRootPart")
+            local hum = mob:FindFirstChild("Humanoid")
+            if mhrp and hum and hum.Health > 0 then
+                local d = (mhrp.Position - hrp.Position).Magnitude
+                if d < nd then nearest, nd = mob, d end
+            end
+        end
+    end
+    return nearest
+end
+
+local function attack()
+    -- Common fast-attack pattern; adjust for executor/game version
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:Button1Down(Vector2.new(1280, 672))
+    end)
+    pcall(function()
+        local char = LP.Character
+        if char then
+            for _, tool in ipairs(char:GetChildren()) do
+                if tool:IsA("Tool") then
+                    pcall(function() tool:Activate() end)
+                end
+            end
+        end
+    end)
+end
+
+local function farmLoop()
+    while State.Running do
+        if Config.AutoFarm then
+            local ok, char, hrp, hum = alive()
+            if ok then
+                noclip(true)
+                equipWeapon()
+
+                local level = getLevel()
+                local q = getQuestForLevel(level)
+                State.CurrentQuest = q
+
+                local mySea = detectSea()
+                if q.Sea and q.Sea ~= mySea then
+                    travelToSea(q.Sea)
+                    task.wait(1)
+                end
+
+                if Config.AutoQuest and not hasQuest(q.QuestName) then
+                    setStatus("Taking quest: " .. q.MobName)
+                    tweenTo(q.QuestCFrame)
+                    task.wait(0.3)
+                    startQuest(q)
+                    task.wait(0.5)
+                end
+
+                local mob = findMob(q.MobName)
+                State.CurrentMob = mob
+                if mob and mob:FindFirstChild("HumanoidRootPart") and mob:FindFirstChild("Humanoid") and mob.Humanoid.Health > 0 then
+                    setStatus("Farming: " .. mob.Name .. " (Lv " .. level .. ")")
+                    local offset = Config.SafeMode and CFrame.new(0, Config.FarmDistance, 0) or CFrame.new(0, 0, Config.FarmDistance)
+                    local targetCF = mob.HumanoidRootPart.CFrame * offset
+                    hrp.CFrame = targetCF -- snap-close for responsiveness; tween for travel
+                    hrp.Velocity = Vector3.new(0, 0, 0)
+                    pcall(function()
+                        hrp.CFrame = CFrame.new(hrp.Position, mob.HumanoidRootPart.Position)
+                    end)
+                    attack()
+                else
+                    setStatus("Moving to spawn: " .. q.MobName)
+                    tweenTo(q.MobCFrame)
+                end
+            else
+                setStatus("Waiting for character...")
+            end
+        else
+            noclip(false)
+            setStatus("idle")
+        end
+        task.wait(Config.AttackDelay)
+    end
+end
+
+local function statLoop()
+    while State.Running do
+        if Config.AutoStats then
+            pcall(function()
+                local comm = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("CommF_")
+                comm:InvokeServer("AddPoint", Config.StatTarget, 3)
+            end)
+        end
+        task.wait(2)
+    end
+end
+
+-- Anti-AFK
+pcall(function()
+    LP.Idled:Connect(function()
+        VirtualUser:Button2Down(Vector2.new(0, 0), Workspace.CurrentCamera.CFrame)
+        task.wait(1)
+        VirtualUser:Button2Up(Vector2.new(0, 0), Workspace.CurrentCamera.CFrame)
+    end)
+end)
+
+-- Start
+State.Running = true
+task.spawn(farmLoop)
+task.spawn(statLoop)
+setStatus("loaded")
+
+print("[Crimson Hub] Loaded. Auto Farm ready.")
